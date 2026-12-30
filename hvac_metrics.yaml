@@ -1,0 +1,150 @@
+hvac_metrics:
+  module: hvac_metrics
+  class: HvacMetrics
+  log: arctic_logger_log            # reuse the existing rotating log target
+
+  # Timezone for local calendar-day boundaries (DST-correct).
+  timezone: America/Vancouver
+
+  # Heat pumps to roll up.
+  #
+  # Each pump has two possible sources and the rollup prefers the LIVE one,
+  # falling back to the archive for any day the live source has no samples:
+  #
+  #   entities:  the Macon controller's own HA entities (arctic-fcec /
+  #              arctic-e540). Sampled into temps_raw by the 60 s snapshot
+  #              below, then integrated into the daily rollup. THIS IS THE
+  #              CURRENT SOURCE.
+  #   db_file:   the frozen SQLite archive written by the retired arctic_logger
+  #              RS485 sniffers (last write 2026-09-24). Kept ONLY so historical
+  #              days still roll up; the sniffer hardware has been removed.
+  #              Relative paths resolve against arctic_dir, which defaults to
+  #              ../arctic_logger next to this app.
+  #
+  # NB: hp_id must stay hp1/hp2 -- it keys the temps_raw `kind` column, the
+  # per_hp_json blob and the MQTT topics, so renaming would orphan history.
+  # arctic_dir: /conf/apps/arctic_logger
+  heat_pumps:
+    - hp_id: hp1
+      db_file: arctic_log.db
+      entities:
+        power: sensor.mechanical_room_macon_heat_pump_controller_fcec_hp_1_power
+        thermal: sensor.mechanical_room_macon_heat_pump_controller_fcec_hp_1_thermal_output
+        freq: sensor.mechanical_room_macon_heat_pump_controller_fcec_hp_1_compressor_frequency
+        operation: sensor.mechanical_room_macon_heat_pump_controller_fcec_hp_1_operation
+        compressor: binary_sensor.mechanical_room_macon_heat_pump_controller_fcec_hp_1_compressor
+        ambient: sensor.mechanical_room_macon_heat_pump_controller_fcec_hp_1_outdoor_temperature
+    - hp_id: hp2
+      db_file: arctic_log_hp2.db
+      entities:
+        power: sensor.mechanical_room_macon_heat_pump_controller_e540_hp_2_power
+        thermal: sensor.mechanical_room_macon_heat_pump_controller_e540_hp_2_thermal_output
+        freq: sensor.mechanical_room_macon_heat_pump_controller_e540_hp_2_compressor_frequency
+        operation: sensor.mechanical_room_macon_heat_pump_controller_e540_hp_2_operation
+        compressor: binary_sensor.mechanical_room_macon_heat_pump_controller_e540_hp_2_compressor
+        ambient: sensor.mechanical_room_macon_heat_pump_controller_e540_hp_2_outdoor_temperature
+
+  # Local metrics store (durable; reused by the ARX prototype + dashboards).
+  # Defaults to metrics.db next to this app.
+  # metrics_db: /conf/apps/hvac_metrics/metrics.db
+
+  # Only credit runtime/thermal when the compressor is really drawing (W).
+  cop_min_input_w: 200
+
+  # Backfill this many days from the existing DBs on startup.
+  backfill_days: 30
+
+  # Daily rollup time (local). Computes the *previous* day.
+  run_time: "00:10:00"
+
+  # Zone thermostats whose current_temperature we summarise (min/avg/max).
+  zone_entities:
+    - climate.main_floor
+    - climate.master_bedroom
+    - climate.basement_bunk_rooms
+    - climate.ski_room
+    - climate.basement_master
+
+  # Electric-backup signal (run-hours target: 0).
+  backup_entity: binary_sensor.aeco_1988_backup_running
+
+  # Provisional "high-COP" local hours for the convenience shift_fraction KPI
+  # ONLY. The durable record is the per-hour/per-ambient bins in metrics.db,
+  # so any future window definition recomputes history without a rewrite.
+  night_hours: [22, 23, 0, 1, 2, 3, 4, 5, 6, 7]
+
+  # --- Raw high-cadence temperature logger (dense history for ARX/learning) -
+  # HA's recorder keeps floor/zone temps at only ~5 pts/day for ~5 days with no
+  # long-term statistics -> far too sparse to fit a data-driven slab model.
+  # This read-only sampler snapshots slab/zone/weather signals into the
+  # temps_raw table so dense history accrues from now on. NO actuation.
+  raw_log_enabled: true
+  raw_log_interval_s: 60
+  raw_log_retention_days: 180
+  raw_weather_entity: weather.forecast_home
+  raw_floor_sensors:
+    - sensor.kitchen_bdl_temperature
+    - sensor.dining_room_bdl_temperature
+    - sensor.living_room_bdl_temperature
+    - sensor.foyer_bdl_temperature
+    - sensor.powder_room_bdl_temperature
+    - sensor.master_bedroom_bdl_temperature
+    - sensor.master_bedroom_closet_bdl_temperature
+    - sensor.master_bathroom_bdl_temperature
+    - sensor.ski_room_bdl_temperature
+
+  # --- HVAC INPUT signals (the charge "cause") -----------------------------
+  # Hydronic loop probes are YoLink, EVENT-DRIVEN (~30 min / on big change) ->
+  # logged on state change (listen_state), NOT polled, to avoid stale dupes.
+  # NB: the probe entity_ids are MISLABELED and HP1/HP2 were physically swapped
+  # by a plumbing change, so the map value is the TRUE hydronic role, stored in
+  # the temps_raw `kind` column (the ARX pull keys on kind, not entity_id).
+  raw_loop_probes:
+    sensor.radiant_outflow_temperature: hp1_to_buffer_supply
+    sensor.hp1_to_buffer_tank_temperature: hp2_to_buffer_supply
+    sensor.backup_to_buffer_tank_temperature: backup_to_buffer_supply
+    sensor.heat_pump_out_temperature: buffer_to_hp_return
+    sensor.heat_pump_intake_temperature: buffer_to_radiant_supply
+    sensor.radiant_return_temperature: radiant_to_buffer_return
+  # Computed plant sensors (update often enough to poll with the 60 s snapshot).
+  raw_plant_polled:
+    sensor.aeco_1988_tank_temperature: buffer_tank_temp
+    sensor.hp_1_delta_t: hp1_delta_t
+    sensor.hp_2_delta_t: hp2_delta_t
+
+  # --- Thermux DS18B20 hydronic probes (dense per-zone charge signal) -------
+  # ESP32-POE (thermux, 192.168.10.127) reads DS18B20 probes clamped on the
+  # actual pipes and publishes via MQTT discovery at high cadence -> ALWAYS
+  # fresh, so POLLED with the 60 s snapshot (unlike the event-driven YoLink
+  # loop probes above). This is the upgrade that makes per-zone charge rate
+  # observable directly on EVERY zone (incl. the two basement zones that had
+  # no floor sensor and no clean return before) and on paired/concurrent
+  # nights (no longer merged-loop / solo-only). `kind` carries the true role
+  # so the ARX/predictor pull keys on it, immune to entity_id churn.
+  # Per-zone RETURN temp = the zone's radiant-loop charge proxy. The common
+  # RADIANT SUPPLY header is probed (radiant_supply), so radiant_supply minus
+  # each zone return gives that zone's supply-return ΔT (direct charge rate).
+  raw_thermux_probes:
+    sensor.thermux_radiant_supply: radiant_supply
+    sensor.thermux_main_floor_return: main_floor_return
+    sensor.thermux_master_return: master_bedroom_return
+    sensor.thermux_ski_room_return: ski_room_return
+    sensor.thermux_basement_return: basement_bunk_rooms_return
+    sensor.thermux_basement_master_return_ada: basement_master_return
+    sensor.thermux_hp_1_supply: hp1_supply
+    sensor.thermux_hp_2_supply: hp2_supply
+    sensor.thermux_hp_return: hp_return
+    sensor.thermux_backup_supply: backup_supply
+  # Per-HP electrical/thermal/freq plus operation mode, compressor state and
+  # outdoor ambient are pulled from each heat pump's `entities` map above
+  # (polled with the 60 s snapshot). These are what the daily rollup
+  # reconstructs itself from now that the sniffer DBs are frozen.
+
+  # --- Home Assistant via MQTT discovery (long-term statistics) ------------
+  # Reuses the same broker + credentials as arctic_logger.
+  mqtt_enabled: true
+  mqtt_host: 192.168.10.212
+  mqtt_port: 1883
+  mqtt_username: arctic_sniffer
+  mqtt_password: !secret arctic_mqtt_password
+  mqtt_discovery_prefix: homeassistant
